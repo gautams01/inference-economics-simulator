@@ -5,3 +5,4 @@ __pycache__/
 outputs/*.png
 web/node_modules/
 web/dist/
+web/dist-pages/

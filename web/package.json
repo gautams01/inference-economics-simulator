@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build:pages": "vite build --config vite.pages.config.js && node -e \"require('fs').copyFileSync('dist-pages/v4.html','dist-pages/index.html')\""
   },
   "dependencies": {
     "react": "^18.3.1",
