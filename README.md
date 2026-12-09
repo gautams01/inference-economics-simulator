@@ -35,15 +35,3 @@ token prices) and see the impact.
   and available cash.
 
 All demand, fleet and price inputs are hypothetical, built to show the mechanics.
-
-## Run locally
-
-```bash
-cd web
-npm install
-npm run dev        # open http://localhost:5173/v4.html
-```
-
-`web/src/v4/` holds the current dashboard; `v2`, `v3` and `web/src/App.jsx` are earlier versions. `inference_econ/`
-is the original Python cost model (published throughput only; `pip install -r requirements.txt`, then
-`python -m inference_econ.run`).
