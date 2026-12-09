@@ -1,0 +1,508 @@
+// ═════════════════════════════════════════════════════════════════════════════
+// INFERENCE ECONOMICS SIMULATOR v2 — one month, hour by hour.
+//
+//   buildDemand()  → hourly output tokens/s for every workload stream
+//                    (use case × region × LLM × speed tier), with real weekdays,
+//                    time zones, holidays, growth, autocorrelated noise and spikes.
+//   buildSupply()  → hourly accelerators available in every supply pool
+//                    (our fleet positions + on-demand offers per provider and region),
+//                    with node failures, maintenance, deliveries and market stockouts.
+//   simulate()     → each hour, match demand to supply at least cost (regret-ordered
+//                    placement, see MATCHING), defer Economy work into idle capacity.
+//
+// Throughput comes from the same calibrated roofline as v1 (engine.js). Prices are the
+// real on-demand snapshot from data.json; demand, availability and events are SAMPLE.
+// ═════════════════════════════════════════════════════════════════════════════
+import DATA from "../data.json";
+import * as E from "../engine.js";
+import { CATALOG, MODELS, SAMPLE_FLEET, SAMPLE_PROFILES, REF_RATES, sampleAvailability, ASIC_OFFERS, DEFAULT_PORTS, PRICE_CARD, MODEL_PRICE_MULT, PROVIDER_REGIONS } from "../chips.js";
+
+// ── Calendar: a generic 30-day month, hourly, UTC. Day 1 is a Monday; only weekdays and hours matter. ──
+export const START = Date.UTC(2026, 10, 30);          // any Monday 00:00 UTC
+export const DAYS = 30, HOURS = DAYS * 24;
+// Regions (cloud-style) inside three geographies. Demand and supply are split across regions with
+// SAMPLE shares; each region runs on its own clock (standard time in December).
+export const GEOS = ["US", "EU", "APAC"];
+export const REGION_INFO = {
+  "US-East": { geo: "US", tz: -5, where: "Virginia / New York" }, "US-Central": { geo: "US", tz: -6, where: "Texas / Iowa" }, "US-West": { geo: "US", tz: -8, where: "Oregon / California" },
+  "EU-West": { geo: "EU", tz: 0, where: "Ireland / London" }, "EU-Central": { geo: "EU", tz: 1, where: "Frankfurt / Finland" },
+  "APAC-NE": { geo: "APAC", tz: 9, where: "Tokyo / Seoul" }, "APAC-SE": { geo: "APAC", tz: 8, where: "Singapore" },
+};
+export const REGIONS = Object.keys(REGION_INFO);
+export const REGION_TZ = Object.fromEntries(REGIONS.map(r => [r, REGION_INFO[r].tz]));
+export const geoOf = r => REGION_INFO[r]?.geo ?? r;
+const DEMAND_SPLIT = { US: { "US-East": 45, "US-Central": 20, "US-West": 35 }, EU: { "EU-West": 45, "EU-Central": 55 }, APAC: { "APAC-NE": 55, "APAC-SE": 45 } };
+const SUPPLY_SPLIT = { US: { "US-East": 40, "US-Central": 30, "US-West": 30 }, EU: { "EU-West": 50, "EU-Central": 50 }, APAC: { "APAC-NE": 50, "APAC-SE": 50 } };
+const FLEET_REGION = site => (REGION_INFO[site] ? site : site === "EU" ? "EU-Central" : site === "APAC" ? "APAC-SE" : "US-East");
+const at = (t, tz = 0) => new Date(START + (t + tz) * 3600e3);
+export const localHour = (t, region) => at(t, REGION_TZ[region]).getUTCHours();
+export const isWeekend = (t, tz = 0) => { const d = at(t, tz).getUTCDay(); return d === 0 || d === 6; };
+export const dayOf = (t, tz = 0) => Math.floor((t + tz) / 24) + 1;   // local day number, 1…30
+// Year-end holiday week by local day number: [business use cases, consumer use cases].
+export const HOLIDAYS = { 24: [0.6, 1.1], 25: [0.3, 1.25], 26: [0.65, 1.15], 28: [0.8, 1.05], 29: [0.8, 1.05], 30: [0.55, 1.15] };
+const BUSINESS = p => !["consumer", "batch"].includes(p.key);
+
+// ── Throughput calibration (same as v1): dense η on H100 + Llama 3.3 70B, MoE η on H200 + GPT-OSS 120B ──
+const CFG = DATA.config;
+const ETA = E.calibrateEta(CATALOG.H100_SXM, E.workloadShape(E.LLAMA70B, CFG.model.input_len, CFG.model.output_len), CFG.chips.H100_SXM.gpus_per_replica, DATA.throughput_used.H100_SXM);
+const MOE_REF = DATA.throughput.find(r => r.value && r.chip === "H200" && r.model === MODELS.gptoss_120b.pubName && +r.input_len === 1000 && +r.output_len === 1000);
+const ETA_MOE = MOE_REF ? MOE_REF.value / E.pickTp(CATALOG.H200, E.workloadShape(MODELS.gptoss_120b, 1000, 1000)).perAccel : ETA;
+export const ETA_OF = m => (MODELS[m].moe ? ETA_MOE : ETA);
+export { ETA, ETA_MOE };
+
+// ── On-demand offers: real provider list prices, scaled so each chip's neocloud median matches the transacted rate ──
+const median = a => { const b = [...a].sort((x, y) => x - y), n = b.length; return n ? (n % 2 ? b[(n - 1) / 2] : (b[n / 2 - 1] + b[n / 2]) / 2) : null; };
+const RAW = (DATA.offers || []).filter(o => CATALOG[o.chip]).map(o => ({ ...o, listPrice: +o.usd_per_gpu_hour, listings: +o.listings }));
+const SCALE = c => { const m = median(RAW.filter(o => o.chip === c && o.segment === "neocloud").map(o => o.listPrice)); return REF_RATES[c] && m ? REF_RATES[c].od / m : 1; };
+export const OFFERS = [
+  ...RAW.map(o => ({ id: `${o.provider}|${o.chip}`, provider: o.provider, segment: o.segment, chip: o.chip, price: o.listPrice * SCALE(o.chip), base: sampleAvailability(o) })),
+  ...ASIC_OFFERS.map(o => ({ id: `${o.provider}|${o.chip}`, provider: o.provider, segment: o.segment, chip: o.chip, price: o.usd_per_gpu_hour, base: o.avail })),
+];
+export const PRICE_DATE = RAW[0]?.date;
+const footprint = prov => { const f = PROVIDER_REGIONS[prov] || { US: 100 }, s = Object.values(f).reduce((x, y) => x + y, 0) || 1; return Object.entries(f).map(([g, v]) => [g, v / s]); };
+
+// SAMPLE fleet events within the month.
+export const FLEET_ADDS = [
+  { id: "b200-crusoe-2", chip: "B200", provider: "Crusoe", site: "US-Central", qty: 64, costHr: 4.70, contract: "Reserved 2-yr (new)", startH: 14 * 24 + 6 },
+];
+export const MAINTENANCE = [
+  { pool: "fleet:h200-nebius", qty: 128, startH: 11 * 24 + 1, hours: 8, label: "Planned maintenance — H200 Nebius EU (128)" },
+];
+
+// SAMPLE cluster layout of each reserved position: networked blocks (InfiniBand / NVLink domains) that a single
+// replica can span. "nodes" = standalone servers with no fast network between them. On-demand offers are rented as
+// standalone nodes. A replica must fit inside one cluster (or one node).
+export const FLEET_CLUSTERS = {
+  "h100-cw": [256, 128], "h100-lambda": [64, 64], "h200-nebius": [128, 64, 64], "b200-crusoe": [128], "a100-lambda": [128, 128, 64, 64],
+  "l40s-crusoe": "nodes", "mi300x-crusoe": [64, 64], "mi325x-vultr": [32, 32], "gaudi3-intel": [32], "tpu-gcp": [128, 128],
+  "trn2-aws": [64, 64], "positron-oci": [32, 32], "b200-crusoe-2": [64],
+};
+export const NODE_SIZE = c => (c === "TRN2" || c === "TRN3" ? 16 : 8);
+const clusterSizes = (f, qty) => { const node = NODE_SIZE(f.chip), spec = FLEET_CLUSTERS[f.id];
+  if (spec === "nodes" || !spec) return Array(Math.floor(qty / node)).fill(node);
+  const tot = spec.reduce((a, b) => a + b, 0); return spec.map(x => Math.floor(x * qty / tot / node) * node).filter(x => x > 0); };
+
+// Small helpers
+const poisson = (r, lam) => { let k = 0, p = 1; const L = Math.exp(-lam); do { k++; p *= r(); } while (p > L); return k - 1; };
+const ar1 = (r, n, sigma, rho) => { const out = new Float64Array(n); let x = E.gauss(r) * sigma; for (let t = 0; t < n; t++) { x = rho * x + Math.sqrt(1 - rho * rho) * sigma * E.gauss(r); out[t] = x; } return out; };
+const sumRate = s => { if (s._w == null) { let w = 0; for (let t = 0; t < HOURS; t++) w += s.rate[t]; s._w = w; } return s._w; };
+const round8 = v => Math.max(0, Math.round(v / 8) * 8);
+
+// Token prices, $ per 1M, by LLM and speed tier: { model: { tier: { in, out } } }. Default = the speed-tier price
+// card × each LLM's price multiplier. Cached input is billed at the tier's cached/input ratio.
+export const DEFAULT_PRICES = Object.fromEntries(Object.keys(MODEL_PRICE_MULT).map(m => [m, Object.fromEntries(Object.entries(PRICE_CARD).map(([t, c]) =>
+  [t, { in: +(MODEL_PRICE_MULT[m] * c.input).toFixed(3), out: +(MODEL_PRICE_MULT[m] * c.output).toFixed(3) }]))]));
+export const CACHED_RATIO = Object.fromEntries(Object.entries(PRICE_CARD).map(([t, c]) => [t, c.cached / c.input]));
+// Revenue per million output tokens (input and cached input folded in by the request shape).
+export const revPerM = (model, tier, isl, osl, cacheHit, prices = DEFAULT_PRICES) => {
+  const pr = prices[model]?.[tier] ?? DEFAULT_PRICES[model][tier];
+  return pr.out + (isl / osl) * pr.in * (cacheHit * CACHED_RATIO[tier] + (1 - cacheHit));
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// DEMAND
+// rate(t) = base × weekly shape(local weekday, local hour) × holiday(local day)
+//          × growth(t) × exp(AR(1) noise) × spike(t)
+// Batch document processing arrives as discrete jobs instead of a smooth curve.
+// ═════════════════════════════════════════════════════════════════════════════
+// growth: overall demand growth, % per month. Each use case grows in proportion to its sample growth rate
+// (agents and coding fastest, consumer and batch slowest), scaled so the average use case grows at this rate.
+const MEAN_GROWTH = SAMPLE_PROFILES.reduce((a, p) => a + p.growthPct, 0) / SAMPLE_PROFILES.length;
+export function buildDemand({ seed = 7, scale = 1, noise = 1, spikes = true, holidays = true, growth = 20, prices = DEFAULT_PRICES } = {}) {
+  const r = E.rng(seed * 7919 + 11);
+  const streams = [], events = [];
+  for (const p of SAMPLE_PROFILES) {
+    const shape = E.weekShape(p), biz = BUSINESS(p);
+    for (const reg of p.regions) {
+      // Spikes: ~1 per week per use case and region (launches, viral moments, big customer backfills).
+      const spike = new Float64Array(HOURS).fill(1);
+      if (spikes && p.key !== "batch") for (let s = poisson(r, DAYS / 7 * 1.0); s > 0; s--) {
+        const t0 = Math.floor(r() * HOURS), dur = 2 + Math.floor(r() * 7), mag = 1.3 + r() * 0.9;
+        for (let k = 0; k < dur && t0 + k < HOURS; k++) spike[t0 + k] *= 1 + (mag - 1) * Math.sin(Math.PI * (k + 0.5) / dur);
+        events.push({ t: t0, hours: dur, kind: "spike", label: `${p.label} · ${reg.region}: demand spike ×${mag.toFixed(1)}` });
+      }
+      for (const [region, rs] of Object.entries(DEMAND_SPLIT[reg.region])) {
+      const tz = REGION_TZ[region];
+      const nz = ar1(r, HOURS, p.noise * 2 * noise, 0.9);
+      // Batch jobs: Poisson arrivals (~4 a day, mostly local evening/night), lognormal sizes, same daily mean.
+      let jobs = null;
+      if (p.key === "batch") {
+        jobs = new Float64Array(HOURS);
+        for (let t = 0; t < HOURS; t++) { const h = localHour(t, region), w = h >= 18 || h < 6 ? 0.28 : 0.08; for (let n = poisson(r, w); n > 0; n--) jobs[t] += Math.exp(0.6 * E.gauss(r) - 0.18); }
+        const m = jobs.reduce((a, b) => a + b, 0) / HOURS; for (let t = 0; t < HOURS; t++) jobs[t] /= m || 1;
+      }
+      for (const w of reg.workloads) for (const [tier, tsh] of Object.entries(p.tiers)) {
+        if (!tsh) continue;
+        const base = p.customers * p.perCustomerM * 1e6 * reg.share / 100 * rs / 100 * w.share / 100 * tsh / 100 / 86400 * scale;
+        const rate = new Float64Array(HOURS);
+        for (let t = 0; t < HOURS; t++) {
+          const d = at(t, tz), dow = (d.getUTCDay() + 6) % 7, hd = HOLIDAYS[dayOf(t, tz)], hol = holidays && hd ? hd[biz ? 0 : 1] : 1;
+          const g = Math.pow(1 + growth / 100 * p.growthPct / MEAN_GROWTH, t / HOURS);
+          rate[t] = base * (jobs ? jobs[t] : shape[dow * 24 + d.getUTCHours()]) * (p.key === "batch" ? 1 : hol) * g * Math.exp(nz[t] - (p.noise * 2 * noise) ** 2 / 2) * spike[t];
+        }
+        const cacheHit = w.cacheHit ?? 0;
+        streams.push({ key: `${p.key}|${region}|${w.model}|${tier}`, profile: p.key, profileLabel: p.label, region, geo: reg.region, model: w.model, tier,
+          isl: w.isl, osl: w.osl, cacheHit, burst: w.burst ?? 1, revPerM: revPerM(w.model, tier, w.isl, w.osl, cacheHit, prices), rate });
+      }
+      }
+    }
+  }
+  if (holidays) for (const [d, f] of Object.entries(HOLIDAYS)) if (f[0] <= 0.6) events.push({ t: (+d - 1) * 24, hours: 24, kind: "holiday", label: `Holiday (day ${d}): business demand ×${f[0]}, consumer ×${f[1]}` });
+  return { streams, events: events.sort((a, b) => a.t - b.t) };
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SUPPLY
+// Fleet: contracted accelerators minus failed nodes (8 per node, ~0.15 failures per node
+// per month, 4–24 h to repair) and planned maintenance; one delivery mid-month.
+// Market: each offer's sample availability, split over the provider's regions, then hour by
+// hour: other tenants take capacity in local business hours, AR(1) drift, and stockouts.
+// ═════════════════════════════════════════════════════════════════════════════
+// mode: "both" = reserved fleet + on-demand market; "reserved" = fleet only; "ondemand" = no contracts —
+// the fleet positions become on-demand capacity at the same providers, billed only for hours used.
+export const odRateOf = f => f.odFallback ?? REF_RATES[f.chip]?.od ?? f.costHr;
+// capital (optional): the reserved fleet is prepaid for the month out of starting capital. If capital is short,
+// every reserved position is cut by the same share (whole 8-accelerator nodes).
+export const reservedCommit = fleet => fleet.reduce((a, f) => a + f.qty * f.costHr * (HOURS - f.startH), 0);
+export function buildSupply({ seed = 7, tight = 1, outages = true, stockouts = true, deliveries = true, mode = "both", capital = null } = {}) {
+  const r = E.rng(seed * 104729 + 3);
+  const pools = [], events = [];
+  let fleet = [...SAMPLE_FLEET.map(f => ({ ...f, startH: 0 })), ...(deliveries ? FLEET_ADDS.map(f => ({ ...f, region: f.site })) : [])];
+  const fullCommit = mode === "ondemand" ? 0 : reservedCommit(fleet);
+  if (capital != null && mode !== "ondemand" && capital < fullCommit) { const k = capital / fullCommit; fleet = fleet.map(f => ({ ...f, qty: Math.floor(f.qty * k / 8) * 8 })); }
+  fleet = fleet.map(f => { const clusters = clusterSizes(f, f.qty); return { ...f, clusters, qty: clusters.reduce((a, b) => a + b, 0) }; });
+  const commit = mode === "ondemand" ? 0 : reservedCommit(fleet);
+  for (const f of fleet) {
+    const id = `fleet:${f.id}`, owned = new Int32Array(HOURS), qty = new Int32Array(HOURS), down = new Int32Array(HOURS);
+    for (let t = f.startH; t < HOURS; t++) owned[t] = f.qty;
+    if (outages) for (let t = f.startH; t < HOURS; t++) for (let n = poisson(r, f.qty / 8 * 0.15 / HOURS); n > 0; n--) {
+      const dur = 4 + Math.floor(r() * 21); for (let k = 0; k < dur && t + k < HOURS; k++) down[t + k] += 8;
+      events.push({ t, hours: dur, kind: "outage", pool: id, label: `Node failure — ${CATALOG[f.chip].short} ${f.provider} (8 down, ${dur} h)` });
+    }
+    for (const m of MAINTENANCE) if (m.pool === id && outages) { for (let k = 0; k < m.hours; k++) down[m.startH + k] += m.qty; events.push({ t: m.startH, hours: m.hours, kind: "maint", pool: id, label: m.label }); }
+    for (let t = 0; t < HOURS; t++) qty[t] = Math.max(0, owned[t] - down[t]);
+    if (f.startH > 0) events.push({ t: f.startH, hours: 1, kind: "delivery", pool: id, label: `Delivery — ${f.qty} ${CATALOG[f.chip].short} online at ${f.provider} ${f.site}` });
+    const cl = { clusters: f.clusters, node: NODE_SIZE(f.chip) };
+    if (mode === "ondemand") pools.push({ id, kind: "market", chip: f.chip, provider: f.provider, segment: "our account", region: FLEET_REGION(f.region), geo: geoOf(FLEET_REGION(f.region)), site: f.region, price: odRateOf(f), owned, qty, ...cl });
+    else pools.push({ id, kind: "fleet", chip: f.chip, provider: f.provider, region: FLEET_REGION(f.region), geo: geoOf(FLEET_REGION(f.region)), site: f.region, price: f.costHr, contract: f.contract, owned, qty, ...cl });
+  }
+  if (mode !== "reserved") for (const o of OFFERS) for (const [geo, w] of footprint(o.provider)) for (const [region, rs] of Object.entries(SUPPLY_SPLIT[geo])) {
+    const base = o.base * w * rs / 100; if (base < 4) continue;
+    const id = `mkt:${o.id}@${region}`, qty = new Int32Array(HOURS), nz = ar1(r, HOURS, 0.25, 0.97);
+    let out = 0;
+    for (let t = 0; t < HOURS; t++) {
+      if (stockouts && out <= 0 && r() < 1 / (21 * 24)) { out = 6 + Math.floor(r() * 43); events.push({ t, hours: out, kind: "stockout", pool: id, label: `Stockout — ${CATALOG[o.chip].short} at ${o.provider} ${region} (${out} h)` }); }
+      const h = localHour(t, region), busy = !isWeekend(t, REGION_TZ[region]) && h >= 9 && h < 19 ? 0.3 : 0;
+      const hol = dayOf(t, REGION_TZ[region]) >= 24 ? 1.2 : 1;
+      qty[t] = out > 0 ? 0 : round8(base * tight * (1 - busy) * hol * Math.exp(nz[t]));
+      out--;
+    }
+    pools.push({ id, kind: "market", chip: o.chip, provider: o.provider, segment: o.segment, region, geo, site: region, price: o.price, qty, clusters: null, node: NODE_SIZE(o.chip) });
+  }
+  return { pools, events: events.sort((a, b) => a.t - b.t), commit, fullCommit, cash0: capital == null ? null : capital - commit };
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// MATCHING
+// A (stream, pool) pair can serve when the LLM is compiled for the chip, the chip reaches the
+// tier's per-user speed with a replica that fits in the pool, and the region rule allows it.
+// Capacity per accelerator = best tokens/s at that speed ÷ burst headroom.
+// Ranking cost per 1M output tokens = $/hr ÷ (tokens/s × 3,600) × 10⁶ + cross-region penalty
+// × the token's revenue. Fleet pools are ranked at their contract rate (what an hour of that
+// accelerator is worth), so scarce fleet goes to the work it serves most efficiently.
+// Each hour:
+//   1. Place: interactive demand (Fast, Standard, and Economy work at its deadline) by regret.
+//      Every unplaced stream prices its cheapest and second-cheapest pool with room; the stream
+//      that would lose most by waiting (largest gap) is placed first, in whole replicas, on its
+//      cheapest pool. Repeat until all is placed or nothing fits. (Vogel's approximation for
+//      transportation problems; the "greedy" baseline places by fixed tier order instead.)
+//   2. Backfill: rented replicas are moved onto idle fleet that can serve the same work —
+//      fleet is already paid for, so every move is pure saving (most expensive rentals first).
+//   3. Defer: Economy work that can still wait fills leftover fleet only, oldest first; the
+//      rest stays queued until its deadline (then it is placed in step 1, or lost).
+//   4. Idle fleet: with "serve only at a profit" on, steps 1–3 skip pairs whose full cost
+//      exceeds the token's price. Fleet still idle after that takes such work anyway — it is
+//      already paid for, so any revenue beats leaving it idle.
+// ═════════════════════════════════════════════════════════════════════════════
+const TPS = new Map();
+// Best tokens/s per accelerator at the tier's per-user speed, using replicas of at most maxTp accelerators.
+export function tpsAt(chip, s, maxTp = 64) {
+  const k = `${chip}|${s.model}|${s.isl}|${s.osl}|${s.cacheHit}|${s.tier}|${maxTp}`;
+  if (!TPS.has(k)) {
+    const speed = PRICE_CARD[s.tier].speed;
+    let best = null; const byW = {};
+    for (const x of E.frontier(CATALOG[chip], E.workloadShape(MODELS[s.model], s.isl, s.osl, s.cacheHit), ETA_OF(s.model))) {
+      if (x.tp > maxTp || x.perUser < speed) continue;
+      if (!best || x.perAccel > best.perAccel) best = x;
+      if (!byW[x.tp] || x.perAccel > byW[x.tp].perAccel) byW[x.tp] = x;
+    }
+    // Replica options, narrowest first, each faster per accelerator than any narrower one.
+    const opts = []; for (const w of Object.keys(byW).map(Number).sort((a, b) => a - b)) if (!opts.length || byW[w].perAccel > opts[opts.length - 1].tps) opts.push({ tp: w, tps: byW[w].perAccel });
+    TPS.set(k, best && { tps: best.perAccel, tpr: best.tp, batch: best.batch, perUser: best.perUser, opts });
+  }
+  return TPS.get(k);
+}
+const compiled = (m, c) => (DEFAULT_PORTS[m] || []).includes(c);
+// Largest replica a pool can host most of the month: power of two ≤ its median availability.
+// Widest replica a pool can host: its largest networked cluster, or one node for standalone servers.
+const poolMaxTp = p => { const m = p.clusters && p.clusters.length ? Math.max(...p.clusters) : p.node; let w = 1; while (w * 2 <= Math.min(64, m)) w *= 2; return w; };
+// Free capacity for one hour, tracked per cluster: fit(p, width) = accelerators usable by replicas of that width;
+// take() places replicas best-fit (smallest cluster that holds one) and records where; put() returns them.
+function capacity(pools, t, mktScale) {
+  const P = pools.length, avail = new Int32Array(P), cfree = new Array(P).fill(null);
+  for (let p = 0; p < P; p++) {
+    const pl = pools[p];
+    avail[p] = pl.kind === "fleet" ? pl.qty[t] : Math.floor(pl.qty[t] * mktScale);
+    if (pl.clusters) {                                         // spread failed / maintenance nodes over clusters, largest first
+      const c = (pl.owned ? pl.owned[t] : avail[p]) > 0 ? pl.clusters.slice() : pl.clusters.map(() => 0);
+      let down = c.reduce((a, b) => a + b, 0) - avail[p];
+      while (down > 0) { let k = 0; for (let i = 1; i < c.length; i++) if (c[i] > c[k]) k = i; const m = Math.min(pl.node, down, c[k]); if (m <= 0) break; c[k] -= m; down -= m; }
+      cfree[p] = c;
+    }
+  }
+  return {
+    avail,
+    fit(p, tp) { const c = cfree[p]; if (!c) return tp <= pools[p].node ? Math.floor(avail[p] / tp) * tp : 0; let s = 0; for (const x of c) s += Math.floor(x / tp) * tp; return s; },
+    take(p, acc, tp) { avail[p] -= acc; const c = cfree[p]; if (!c) return null; const cl = [];
+      for (let r = Math.round(acc / tp); r > 0; r--) { let bk = -1; for (let k = 0; k < c.length; k++) if (c[k] >= tp && (bk < 0 || c[k] < c[bk])) bk = k; if (bk < 0) break; c[bk] -= tp;
+        const last = cl[cl.length - 1]; if (last && last[0] === bk) last[1] += tp; else cl.push([bk, tp]); }
+      return cl; },
+    put(p, a, n) { avail[p] += n; const c = cfree[p]; if (!c || !a.cl) return;
+      while (n > 0 && a.cl.length) { const last = a.cl[a.cl.length - 1], m = Math.min(n, last[1]); c[last[0]] += m; last[1] -= m; n -= m; if (!last[1]) a.cl.pop(); } },
+    big(p) { const c = cfree[p]; return c ? (c.length ? Math.max(...c) : 0) : Math.min(pools[p].node, avail[p]); },
+  };
+}
+
+// Returns, per stream, every pool that can serve it, cheapest first; `ok` = full cost ≤ the token's revenue.
+// Region rule: same region → no penalty; another region in the same geography → regionPen; another
+// geography → barred for EU work (residency) and Fast work (latency), else crossPen.
+// Region rule: work may run in any region as long as the customer's commitment holds — EU work stays in the EU (data
+// residency) and Fast work stays in its geography (round-trip latency). crossPen / regionPen (share of revenue) are
+// optional penalties for serving away from the customer's region; 0 by default.
+export function eligibility(streams, pools, { residency = true, fastLocal = true, crossPen = 0, regionPen = 0 } = {}) {
+  const fit = (p, s) => p.region === s.region ? 0 : p.geo === s.geo ? regionPen / 100 : (residency && s.geo === "EU") || (fastLocal && s.tier === "fast") ? null : crossPen / 100;
+  const maxTp = pools.map(poolMaxTp);
+  return streams.map(s => pools.map((p, pi) => {
+    if (!compiled(s.model, p.chip)) return null;
+    const pen = fit(p, s); if (pen == null) return null;
+    const x = tpsAt(p.chip, s, maxTp[pi]); if (!x) return null;
+    const cap = x.tps / s.burst, unit = p.price / (cap * 3600) * 1e6, rank = unit + pen * s.revPerM;
+    return { pi, cap, tp: x.opts[0].tp, opts: x.opts.map(o => ({ tp: o.tp, cap: o.tps / s.burst })), unit, rank, pen, perUser: x.perUser, fleet: p.kind === "fleet", ok: rank <= s.revPerM };
+  }).filter(Boolean).sort((a, b) => a.rank - b.rank || b.fleet - a.fleet));
+}
+
+// Fewest accelerators that carry d tokens/s on this pair, in whole replicas of any listed width,
+// limited to what the pool has free: { acc, tok, tp }. (e.tp = narrowest width, used as the "has room" test.)
+function size(e, d, freeW) {
+  let best = null;
+  for (const o of e.opts) {
+    const reps = Math.min(Math.ceil(d / (o.cap * o.tp) - 1e-9), Math.floor(freeW(o.tp) / o.tp)); if (reps <= 0) continue;
+    const acc = reps * o.tp, tok = Math.min(d, acc * o.cap);
+    if (!best || tok > best.tok + 1e-6 || (tok >= best.tok - 1e-6 && acc < best.acc)) best = { acc, tok, tp: o.tp, cap: o.cap };
+  }
+  return best;
+}
+
+// guard: never open a rented replica whose actual cost per token (a part-filled last replica costs in
+// full) exceeds the token's price.
+function place(cls, pairs, cap, algo, onlyFleet, out, step = 1, guard = false) {
+  const n = cls.length, ptr = new Int32Array(n);
+  // A rented pool is skipped when even its narrowest replica, part-filled with what is left, loses money
+  // (stays true as the remaining demand shrinks, so the scan pointer can move past it).
+  const loses = (e, c) => { if (!guard || e.fleet) return false; const o = e.opts[0], acc = Math.ceil(c.d / (o.cap * o.tp) - 1e-9) * o.tp;
+    return e.unit * acc * o.cap / Math.min(c.d, acc * o.cap) + e.pen * c.rev > c.rev; };
+  const freeW = e => tp => { const f = cap.fit(e.pi, tp); return e.inc ? Math.min(f, Math.floor(e.inc.left / tp) * tp) : f; };
+  const free = e => freeW(e)(e.tp);
+  const room = (L, i, c) => { for (; i < L.length; i++) { const e = L[i]; if ((!onlyFleet || e.fleet) && free(e) >= e.tp && !(c.ban && c.ban.has(e.pi)) && !loses(e, c)) return i; } return -1; };
+  // Each group's best and second-best pool are cached and recomputed only when that group or one of
+  // those two pools changes.
+  const b1 = new Int32Array(n).fill(-2), b2 = new Int32Array(n).fill(-2), sc = new Float64Array(n);
+  const refresh = k => {
+    const c = cls[k], L = pairs[c.s];
+    if (c.d <= 1e-6) { b1[k] = -1; return; }
+    const i1 = room(L, ptr[k], c); b1[k] = i1; if (i1 < 0) return; ptr[k] = i1;
+    if (algo === "greedy") { sc[k] = -k; return; }                         // groups arrive in priority order
+    const i2 = room(L, i1 + 1, c); b2[k] = i2;
+    sc[k] = Math.min(i2 < 0 ? c.lost : L[i2].rank, c.lost) - L[i1].rank;
+  };
+  let iters = 0;
+  for (;;) {
+    let bk = -1, bScore = -Infinity;
+    for (let k = 0; k < n; k++) {
+      if (b1[k] === -2) refresh(k);
+      if (b1[k] < 0) continue;
+      if (sc[k] > bScore) { bScore = sc[k]; bk = k; }
+      if (algo === "greedy") break;
+    }
+    if (bk < 0) break;
+    const c = cls[bk], e = pairs[c.s][b1[bk]], z = size(e, c.d, freeW(e));
+    if (guard && !e.fleet && e.unit * z.acc * z.cap / z.tok + e.pen * c.rev > c.rev) { (c.ban = c.ban || new Set()).add(e.pi); b1[bk] = -2; continue; }
+    const cl = cap.take(e.pi, z.acc, z.tp); if (e.inc) e.inc.left -= z.acc; c.d -= z.tok; c.served += z.tok; iters++;
+    out.push({ s: c.s, p: e.pi, acc: z.acc, tok: z.tok, tp: z.tp, cap: z.cap, pen: e.pen, e, step, kept: !!e.inc, cl });
+    b1[bk] = -2;
+    for (let k = 0; k < n; k++) if (b1[k] >= 0) { const L = pairs[cls[k].s]; if (L[b1[k]].pi === e.pi || (b2[k] >= 0 && L[b2[k]].pi === e.pi)) b1[k] = -2; }
+  }
+  return iters;
+}
+
+// Move rented work onto idle fleet that can serve it (most expensive rentals first).
+function backfill(alloc, pairs, cap, pools) {
+  let moved = 0;
+  const rented = alloc.filter(a => !a.e.fleet).sort((a, b) => pools[b.p].price * b.acc - pools[a.p].price * a.acc);
+  for (const a of rented) for (const f of pairs[a.s]) {
+    if (a.tok <= 1e-6) break;
+    const freeW = tp => { const x = cap.fit(f.pi, tp); return f.inc ? Math.min(x, Math.floor(f.inc.left / tp) * tp) : x; };
+    if (!f.fleet || freeW(f.tp) < f.tp || f.pen > a.pen) continue;
+    const z = size(f, a.tok, freeW); if (!z) continue;
+    const cl = cap.take(f.pi, z.acc, z.tp); if (f.inc) f.inc.left -= z.acc; a.tok -= z.tok; moved++;
+    alloc.push({ s: a.s, p: f.pi, acc: z.acc, tok: z.tok, tp: z.tp, cap: z.cap, pen: f.pen, e: f, step: 2, kept: !!f.inc, cl });
+    const keep = a.tok > 1e-6 ? Math.ceil(a.tok / (a.cap * a.tp) - 1e-9) * a.tp : 0;   // rented replicas still needed
+    cap.put(a.p, a, a.acc - keep); a.acc = keep;
+  }
+  for (let i = alloc.length - 1; i >= 0; i--) if (alloc[i].acc <= 0) alloc.splice(i, 1);
+  return moved;
+}
+
+// Serving classes: demand pooled by region × LLM × tier. One replica of an LLM in a region serves
+// every use case's requests in that tier, so use cases share replicas; the class's request shape,
+// burst headroom and price are the volume-weighted blend of its member streams.
+export function servingClasses(streams) {
+  const map = {}, out = [];
+  streams.forEach((s, i) => {
+    const k = `${s.region}|${s.model}|${s.tier}`;
+    let c = map[k];
+    if (!c) { c = map[k] = { key: k, region: s.region, geo: s.geo, model: s.model, tier: s.tier, members: [], w: 0, isl: 0, osl: 0, cacheHit: 0, burst: 0, revPerM: 0, rate: new Float64Array(HOURS) }; out.push(c); }
+    let w = 0; for (let t = 0; t < HOURS; t++) { c.rate[t] += s.rate[t]; w += s.rate[t]; }
+    c.members.push(i); c.w += w; c.isl += w * s.isl; c.osl += w * s.osl; c.cacheHit += w * s.cacheHit; c.burst += w * s.burst; c.revPerM += w * s.revPerM;
+  });
+  for (const c of out) { const w = c.w || 1; c.isl = Math.round(c.isl / w); c.osl = Math.round(c.osl / w); c.cacheHit = +(c.cacheHit / w).toFixed(2); c.burst = +(c.burst / w).toFixed(2); c.revPerM /= w; }
+  return out;
+}
+
+export function simulate(demand, supply, opt = {}) {
+  const members = demand.streams, { pools } = supply;
+  const streams = servingClasses(members);                   // the matcher works on serving classes
+  const { algo = "regret", deferH = 12 } = opt;
+  const all = eligibility(streams, pools, opt), pairs = opt.profitableOnly === false ? all : all.map(L => L.filter(e => e.ok));
+  // Replica continuity. A replica is an LLM's weights loaded on a set of accelerators; requests finish in seconds to
+  // minutes, so work can move between hours, but a new replica serves nothing while its weights load. Running
+  // replicas keep their work first each hour (scaled down if demand fell); every new placement — including one that
+  // moves work — gets its first-hour capacity cut by the start-up time, so the matcher only moves when it pays.
+  const loadMin = opt.loadMin ?? 10, warm = Math.max(0.05, 1 - loadMin / 60);
+  const slow = L => L.map(e => ({ ...e, cap: e.cap * warm, opts: e.opts.map(o => ({ ...o, cap: o.cap * warm })), unit: e.unit / warm, rank: e.rank + e.unit * (1 / warm - 1) }))
+    .sort((a, b) => a.rank - b.rank || b.fleet - a.fleet);
+  const pairsN = pairs.map(slow), allN = all.map(slow);
+  const entryOf = all.map(L => new Map(L.map(e => [e.pi, e])));
+  // Each hour, every replica that ran last hour is offered back to its group at full speed, limited to the
+  // accelerators it had: { "class|pool|width" → accelerators }. Everything else starts new and pays start-up.
+  let running = new Map();
+  // Built once per hour; each plan resets the budgets. Incumbents are merged into the (sorted) lists in linear time.
+  const withIncumbents = () => {
+    const inc = new Map(), budgets = [];
+    if (loadMin > 0) for (const [k, acc] of running) {
+      const [si, p, tp] = k.split("|").map(Number), e = entryOf[si].get(p), o = e && e.opts.find(x => x.tp === tp); if (!o) continue;
+      const b = { left: acc, acc0: acc }; budgets.push(b);
+      if (!inc.has(si)) inc.set(si, []);
+      inc.get(si).push({ ...e, tp, cap: o.cap, opts: [o], inc: b });
+    }
+    for (const L of inc.values()) L.sort((a, b) => a.rank - b.rank);
+    const mergeL = (A, L) => { const out = []; let i = 0, j = 0;
+      while (i < A.length || j < L.length) out.push(j >= L.length || (i < A.length && A[i].rank <= L[j].rank) ? A[i++] : L[j++]); return out; };
+    const merge = (base, okOnly) => { const out = base.slice(); for (const [si, A] of inc) { const add = okOnly ? A.filter(e => e.ok) : A; if (add.length) out[si] = mergeL(add, base[si]); } return out; };
+    return { P1: merge(pairsN, opt.profitableOnly !== false), PA: merge(allN, false), reset: () => { for (const b of budgets) b.left = b.acc0; } };
+  };
+  const S = streams.length, P = pools.length;
+  const tierRank = { fast: 0, standard: 1, economy: 2 };
+  const order = streams.map((s, i) => i).sort((a, b) => tierRank[streams[a].tier] - tierRank[streams[b].tier] || streams[b].revPerM - streams[a].revPerM);
+  const queues = streams.map(() => []);                       // economy backlog: [{ tok, born }]
+  const hours = [];
+  let cash = supply.cash0 ?? null, mktScale = 1;
+  for (let t = 0; t < HOURS; t++) {
+    const arrive = new Float64Array(S), served = new Float64Array(S), lost = new Float64Array(S);
+    const now0 = [], flex0 = [];
+    for (const i of order) {
+      const s = streams[i], rate = s.rate[t]; arrive[i] = rate;
+      const lostCost = s.revPerM * 1.5;                       // a token not served: lost revenue + churn
+      if (s.tier === "economy" && deferH > 0) {
+        queues[i].push({ tok: rate * 3600, born: t });
+        let due = 0, wait = 0; for (const q of queues[i]) (t - q.born >= deferH - 1 ? (due += q.tok) : (wait += q.tok));
+        if (due > 0) now0.push({ s: i, d: due / 3600, served: 0, lost: lostCost, rev: s.revPerM });
+        if (wait > 0) flex0.push({ s: i, d: wait / 3600, served: 0, lost: lostCost, rev: s.revPerM });
+      } else now0.push({ s: i, d: rate, served: 0, lost: lostCost, rev: s.revPerM });
+    }
+    // One full plan for the hour with a given placement order. Its value = revenue (after penalties)
+    // minus rental spend; the fleet is paid either way.
+    // fleetFirst: fill reserved capacity before looking at on-demand (reserved is paid either way).
+    const plan = (order1, doBackfill, fleetFirst = false) => {
+      const cap = capacity(pools, t, mktScale);
+      const now = now0.map(c => ({ ...c })), flex = flex0.map(c => ({ ...c })), alloc = [];
+      reset();
+      if (fleetFirst) place(now, P1, cap, order1, true, alloc, 1);
+      const iters = place(now, P1, cap, order1, false, alloc, 1, opt.profitableOnly !== false);
+      const moved = doBackfill ? backfill(alloc, P1, cap, pools) : 0;
+      place(flex, P1, cap, "greedy", true, alloc, 3);
+      if (opt.profitableOnly !== false) place([...now, ...flex], PA, cap, "greedy", true, alloc, 4);
+      let value = 0; for (const a of alloc) value += a.tok * 3600 * streams[a.s].revPerM / 1e6 * (1 - a.pen) - (pools[a.p].kind === "fleet" ? 0 : a.acc * pools[a.p].price);
+      return { now, flex, alloc, iters, moved, value, order: fleetFirst ? "fleet" : order1, cap };
+    };
+    // Default: plan the hour in regret order and in tier order (both with backfill), keep the more profitable.
+    // Baseline: tier order only, no backfill.
+    const { P1, PA, reset } = withIncumbents();
+    let best, alt = null;
+    const run = () => { if (algo === "greedy") { best = plan("greedy", false); alt = null; }
+      else { const ps = [plan("regret", true), plan("greedy", true), plan("regret", true, true)].sort((a, b) => b.value - a.value); [best, alt] = ps; } };
+    run();
+    // Cash limit: on-demand spend this hour can't exceed cash on hand (unused capital plus earnings so far).
+    // Shrink the on-demand capacity offered to the matcher until the plan fits; reserved is already paid.
+    let cashBound = false;
+    if (cash != null) for (let k = 0; k < 6; k++) {
+      const od = best.alloc.reduce((a, x) => a + (pools[x.p].kind === "fleet" ? 0 : x.acc * pools[x.p].price), 0);
+      if (od <= Math.max(0, cash) + 1e-6) break;
+      cashBound = true; mktScale *= k < 5 ? Math.max(0, cash) / od * 0.95 : 0; run();
+    }
+    mktScale = 1;
+    const { now, flex, alloc, iters, moved } = best;
+    for (const c of [...now, ...flex]) served[c.s] += c.served;
+    // Settle: interactive misses are lost; economy consumes its queue oldest-first, expired work is lost.
+    for (const c of now) if (streams[c.s].tier !== "economy" || deferH <= 0) lost[c.s] += c.d;
+    let backlog = 0;
+    for (let i = 0; i < S; i++) {
+      if (streams[i].tier !== "economy" || deferH <= 0) continue;
+      let left = served[i] * 3600; const q = queues[i];
+      while (q.length && left > 0) { const take = Math.min(left, q[0].tok); q[0].tok -= take; left -= take; if (q[0].tok <= 1e-6) q.shift(); }
+      while (q.length && t - q[0].born >= deferH - 1) { lost[i] += q[0].tok / 3600; q.shift(); }
+      backlog += q.reduce((a, x) => a + x.tok, 0);
+    }
+    // Money for the hour.
+    let costFleet = 0, costOD = 0, rev = 0, pen = 0, fleetOwned = 0, fleetUp = 0, fleetUsed = 0, odUsed = 0;
+    for (let p = 0; p < P; p++) if (pools[p].kind === "fleet") { costFleet += pools[p].owned[t] * pools[p].price; fleetOwned += pools[p].owned[t]; fleetUp += pools[p].qty[t]; }
+    for (const a of alloc) {
+      const s = streams[a.s], pl = pools[a.p], r = a.tok * 3600 * s.revPerM / 1e6;
+      rev += r; pen += r * a.pen;
+      if (pl.kind === "fleet") fleetUsed += a.acc; else { costOD += a.acc * pl.price; odUsed += a.acc; }
+    }
+    if (cash != null) cash += rev - pen - costOD;
+    let kept = 0, started = 0; running = new Map();
+    for (const a of alloc) { if (a.kept) kept += a.acc; else started += a.acc; const k = `${a.s}|${a.p}|${a.tp}`; running.set(k, (running.get(k) || 0) + a.acc); }
+    const big = new Int16Array(P); for (let p = 0; p < P; p++) big[p] = best.cap.big(p);
+    hours.push({ t, big, arrive, served, lost, alloc, backlog, iters, moved, order: best.order, gain: alt ? best.value - alt.value : 0, costFleet, costOD, rev: rev - pen, pen, fleetOwned, fleetUp, fleetUsed, odUsed, cash, cashBound, kept, started });
+  }
+  // Back to use-case streams: each class's served / lost / placements split by its members' share of
+  // the hour's arrivals (by monthly volume when nothing arrived, e.g. economy backlog).
+  const M = members.length;
+  for (const h of hours) {
+    const arrive = new Float64Array(M), served = new Float64Array(M), lost = new Float64Array(M), share = new Float64Array(M), alloc = [];
+    streams.forEach((c, k) => {
+      const A = h.arrive[k];
+      for (const i of c.members) { arrive[i] = members[i].rate[h.t]; share[i] = A > 0 ? arrive[i] / A : sumRate(members[i]) / (c.w || 1); served[i] = h.served[k] * share[i]; lost[i] = h.lost[k] * share[i]; }
+    });
+    for (const a of h.alloc) for (const i of streams[a.s].members) if (share[i] > 0) alloc.push({ ...a, s: i, acc: a.acc * share[i], tok: a.tok * share[i] });
+    Object.assign(h, { calloc: h.alloc.map(a => ({ ...a, c: a.s })), alloc, arrive, served, lost });
+  }
+  const sumH = f => hours.reduce((a, h) => a + f(h), 0);
+  const tot = { costFleet: sumH(h => h.costFleet), costOD: sumH(h => h.costOD), rev: sumH(h => h.rev), pen: sumH(h => h.pen),
+    arrive: sumH(h => h.arrive.reduce((a, b) => a + b, 0)) * 3600, served: sumH(h => h.served.reduce((a, b) => a + b, 0)) * 3600, lost: sumH(h => h.lost.reduce((a, b) => a + b, 0)) * 3600,
+    fleetUsedH: sumH(h => h.fleetUsed), fleetUpH: sumH(h => h.fleetUp), odH: sumH(h => h.odUsed), keptH: sumH(h => h.kept), startedH: sumH(h => h.started) };
+  tot.cost = tot.costFleet + tot.costOD; tot.margin = tot.rev - tot.cost;
+  return { hours, tot, pairs: all, classes: streams };
+}

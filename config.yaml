@@ -1,0 +1,76 @@
+# Inference Economics Simulator v1 configuration
+#
+# The workload is pinned to the only cross-chip-comparable published benchmark
+# shape we could source (NVIDIA TensorRT-LLM perf overview, Llama 3.3 70B FP8).
+# Throughput rows in data/throughput.csv are only used when model, precision,
+# batch_size, input_len and output_len all match these values exactly.
+model:
+  name: Llama-3.3-70B-Instruct
+  precision: FP8
+  # Published max-throughput benchmarks do not fix a batch size: the server
+  # batches as many requests as fit ("offline, maximum load"). "max_load" marks
+  # that regime explicitly rather than inventing a number.
+  batch_size: max_load
+  input_len: 1000
+  output_len: 1000
+
+# Chips in scope. Keys must match the `chip` column in data/*.csv.
+# price_ids map each chip to the identifier used by the refreshable sources.
+chips:
+  H100_SXM:
+    label: NVIDIA H100 SXM
+    gpus_per_replica: 2          # TP2, as in the published benchmark
+    price_ids:
+      ondemand_gpi: H100         # ewyluda/gpu-price-index gpu_model (H100 = SXM)
+      reserved_computedesk: CDGXH100
+  B200:
+    label: NVIDIA B200
+    gpus_per_replica: 1          # 70B FP8 weights fit in 180 GB
+    price_ids:
+      ondemand_gpi: B200
+      reserved_computedesk: CDGXB200
+  MI300X:
+    label: AMD MI300X
+    gpus_per_replica: 1          # 70B FP8 weights fit in 192 GB
+    price_ids:
+      ondemand_gpi: MI300X
+      reserved_computedesk: null # Compute Desk publishes no MI300X index
+  H200:
+    label: NVIDIA H200
+    gpus_per_replica: 1          # 141 GB holds 70B FP8 + KV cache
+    price_ids:
+      ondemand_gpi: H200
+      reserved_computedesk: CDGXH200
+  A100_80GB:
+    label: NVIDIA A100 80GB SXM
+    gpus_per_replica: 2
+    price_ids:
+      ondemand_gpi: A100-80GB
+      reserved_computedesk: null
+  L40S:
+    label: NVIDIA L40S
+    gpus_per_replica: 4          # 48 GB cards: TP4 leaves room for KV cache
+    price_ids:
+      ondemand_gpi: L40S
+      reserved_computedesk: null
+# Chips that are not bought on the market in this model (MI325X, Gaudi 3, TPU v6e,
+# Trainium2) live only in the dashboard's fleet catalog: web/src/chips.js.
+
+workload:
+  daily_output_tokens: 5000000000   # 5B output tokens/day
+
+rebalance:
+  baseline_chip: H100_SXM
+  switching_cost_usd: 5000          # cost charged per workload move
+  rebalance_threshold_pct: 10       # move only if cheapest chip is >10% cheaper
+
+sensitivity:
+  range_pct_min: -20
+  range_pct_max: 20
+  step_pct: 5
+
+data:
+  prices_ondemand: data/prices_ondemand.csv
+  prices_reserved: data/prices_reserved.csv
+  throughput: data/throughput.csv
+  market_offers: data/market_offers.csv   # provider x chip on-demand snapshot
