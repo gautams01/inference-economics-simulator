@@ -673,7 +673,7 @@ function Sankey({ left, right, links, unit = "tok/s total" }) {
 // ─── Sparkline: available vs in use over the month, with the cursor ──
 
 // ═════════════════════════════════════════════════════════════════════════════
-export default function V4({ initialHour = 0, initialMode = "ondemand" }) {
+export default function V4({ initialHour = 0, initialMode = "both" }) {
   // Scenario
   const [seed, setSeed] = useState(1);
   const scale = 2.5;   // demand volume: 2.5× the sample customer profiles
